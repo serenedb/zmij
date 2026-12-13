@@ -328,6 +328,26 @@ TEST(float_test, write_fixed) {
 }
 
 // Big precision (> 18) routes write_scientific, write_general, and write_fixed
+// Fixed notation past 18 digits: a fraction and an integral part below 2**53,
+// an integer below 2**64 and a larger one each take their own path.
+TEST(float_test, write_fixed_past_18_digits) {
+  const float values[] = {12345.67f, 0.75f, 16777215.5f, 16777216.0f,
+                          9999999980506447872.0f, 18446742974197923840.0f,
+                          18446744073709551616.0f, 3.4028235e38f};
+  for (float value : values) {
+    for (int precision = 0; precision <= 18; ++precision) {
+      char ref[64];
+      snprintf(ref, sizeof(ref), "%.*f", precision, double(value));
+      EXPECT_EQ(to_fixed(value, precision), ref)
+          << "value=" << value << " precision=" << precision;
+      snprintf(ref, sizeof(ref), "%.*f", precision, -double(value));
+      EXPECT_EQ(to_fixed(-value, precision), ref)
+          << "value=" << -value << " precision=" << precision;
+    }
+  }
+}
+
+// Big precision (> 18) routes write_scientific, write_general, and write_fixed
 // through write_big; all must match printf's %e, %g, and %f.
 TEST(float_test, write_big) {
   auto check = [](float value, int precision) {
@@ -763,6 +783,35 @@ TEST(double_test, write_fixed) {
   EXPECT_EQ(std::string(buf, end), std::string(ref));
   EXPECT_EQ(end, buf + zmij::buffer_sizes<double>::fixed);
   EXPECT_EQ(buf[zmij::buffer_sizes<double>::fixed], '?');
+}
+
+// Fixed notation past 18 digits: a fraction and an integral part below 2**53,
+// an integer below 2**64 and a larger one each take their own path.
+TEST(double_test, write_fixed_past_18_digits) {
+  const double values[] = {12345.67,
+                           99999.995,
+                           0.125,
+                           4503599627370495.5,
+                           9007199254740991.0,
+                           9007199254740992.0,
+                           9999999999999998976.0,
+                           1e19,
+                           18446744073709549568.0,
+                           18446744073709551616.0,
+                           1e22,
+                           1e300,
+                           std::numeric_limits<double>::max()};
+  for (double value : values) {
+    for (int precision = 0; precision <= 18; ++precision) {
+      char ref[zmij::buffer_sizes<double>::fixed + 1];
+      snprintf(ref, sizeof(ref), "%.*f", precision, value);
+      EXPECT_EQ(to_fixed(value, precision), ref)
+          << "value=" << value << " precision=" << precision;
+      snprintf(ref, sizeof(ref), "%.*f", precision, -value);
+      EXPECT_EQ(to_fixed(-value, precision), ref)
+          << "value=" << -value << " precision=" << precision;
+    }
+  }
 }
 
 TEST(double_test, negative_precision) {

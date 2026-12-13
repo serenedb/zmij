@@ -15,6 +15,21 @@
 #include <limits>       // std::numeric_limits
 #include <type_traits>  // std::conditional
 
+#if ZMIJ_CPLUSPLUS >= 201703L && defined(__has_include)
+#  if __has_include(<charconv>)
+#    include <charconv>  // std::to_chars
+#  endif
+#endif
+// libc++ has had floating-point std::to_chars since version 14 but does not
+// announce __cpp_lib_to_chars, which also covers std::from_chars.
+#if defined(__cpp_lib_to_chars) || \
+    (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION >= 140000 && \
+     ZMIJ_CPLUSPLUS >= 201703L)
+#  define ZMIJ_USE_STD_TO_CHARS 1
+#else
+#  define ZMIJ_USE_STD_TO_CHARS 0
+#endif
+
 #if ZMIJ_USE_NEON
 #  include <arm_neon.h>
 #endif
@@ -1248,10 +1263,76 @@ ZMIJ_INLINE auto to_decimal(uint64_t bin_sig, int bin_exp,
   return {dec_sig * pow10s[18 - precision], dec_exp + precision - 1};
 }
 
-// Writes bin_sig * 2**bin_exp in fixed notation with `precision` fractional
-// digits, correctly rounded (ties to even) via exact big-integer arithmetic.
-auto write_fixed_big(char* buffer, uint64_t bin_sig, int bin_exp,
-                     int precision) noexcept -> char* {
+// Returns the number of decimal digits of `value`, 1 for 0.
+ZMIJ_INLINE auto count_digits(uint64_t value) noexcept -> int {
+  int num_digits = compute_dec_exp(63 - clz(value | 1)) + 1;
+  uint64_t bound =
+      num_digits < 19 ? pow10s[num_digits] : uint64_t(10000000000000000000u);
+  return num_digits + (value >= bound);
+}
+
+// Writes the `num_digits` low decimal digits of `value` < 10**20.
+ZMIJ_INLINE auto write_low_digits(char* buffer, uint64_t value,
+                                  int num_digits) noexcept -> char* {
+  char digits[20];
+  uint64_t hi = value / pow10s[16];
+  memcpy(digits, digits2(size_t(hi / 100)), 2);
+  memcpy(digits + 2, digits2(size_t(hi % 100)), 2);
+  auto lo = to_digits<64>(value - hi * pow10s[16], static_data).digits;
+  memcpy(digits + 4, &lo, 16);
+  memcpy(buffer, digits + 20 - num_digits, size_t(num_digits));
+  return buffer + num_digits;
+}
+
+// Writes bin_sig * 2**bin_exp, |value|, in fixed notation with `precision`
+// fractional digits, correctly rounded (ties to even), when that takes more
+// than 18 digits. `buffer` holds buffer_sizes<Float>::fixed - 1 chars.
+template <typename Float>
+auto write_fixed_big(char* buffer, uint64_t bin_sig, int bin_exp, int precision,
+                     Float value) noexcept -> char* {
+  if (bin_exp < 0) {
+    // value < 2**53 so at least 3 fractional digits make it past 18 digits.
+    // Its integral part (at most 16 digits) and fraction, rounded to
+    // `precision` digits, convert separately: with an even 10**precision a
+    // tie rounds the fraction to even as it does the whole number. The
+    // fraction never rounds up to 1: that takes it within 10**-precision / 2
+    // of 1, more fractional bits than a significand that also holds the
+    // integral part has.
+    assert(precision > 0);
+    int shift = -bin_exp;
+    uint64_t integral = shift < 64 ? bin_sig >> shift : 0;
+    uint64_t fraction =
+        shift < 64 ? bin_sig & ((uint64_t(1) << shift) - 1) : bin_sig;
+    uint64_t fraction_digits = uint64_t(
+        shr_round_even(umul128(fraction, pow10s[precision]), shift));
+    assert(fraction_digits < pow10s[precision]);
+    buffer = write_low_digits(buffer, integral, count_digits(integral));
+    *buffer = '.';
+    uint64_t padded = fraction_digits * pow10s[18 - precision];
+    auto hi = to_digits<64>(padded / 100, static_data).digits;
+    memcpy(buffer + 1, &hi, 16);
+    memcpy(buffer + 17, digits2(size_t(padded % 100)), 2);
+    return buffer + 1 + precision;
+  }
+  if (bin_exp <= 64 - float_traits<Float>::digits) {
+    uint64_t integral = bin_sig << bin_exp;
+    buffer = write_low_digits(buffer, integral, count_digits(integral));
+    if (precision == 0) return buffer;
+    *buffer = '.';
+    memset(buffer + 1, '0', size_t(precision));
+    return buffer + 1 + precision;
+  }
+#if ZMIJ_USE_STD_TO_CHARS
+  // Past 2**64 the integral part takes a big integer, whose conversion to
+  // decimal is quadratic in its size where the standard library's (Ryu printf
+  // in libc++) is linear.
+  if (value < 0) value = -value;
+  return std::to_chars(buffer, buffer + zmij::buffer_sizes<Float>::fixed - 1,
+                       value, std::chars_format::fixed, precision)
+      .ptr;
+#else
+  (void)value;
+#endif
   uint128_t product = umul128(bin_sig, pow10s[precision]);
   uint32_t limbs[float_traits<double>::big_limbs];
   bigint n(bin_exp < 0 ? shr_round_even(product, -bin_exp) : product, limbs,
@@ -1670,7 +1751,7 @@ auto write_fixed(char* buffer, Float value, int precision) noexcept -> char* {
   }
 
   if ZMIJ_UNLIKELY (num_digits > 18)
-    return write_fixed_big(buffer, bin_sig, int(bin_exp), precision);
+    return write_fixed_big(buffer, bin_sig, int(bin_exp), precision, value);
 
   uint64_t dec_sig = 0;
   if (num_digits < num_scaled_digits) {
