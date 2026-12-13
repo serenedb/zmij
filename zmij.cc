@@ -107,6 +107,22 @@ using zmij::detail::umul192_hi128;
 using zmij::detail::write2;
 using zmij::detail::write_digits;
 
+template <typename Float, typename UInt>
+ZMIJ_INLINE auto get_significand(UInt bits) noexcept -> UInt {
+  return float_traits<Float>::get_sig(bits);
+}
+
+// With BMI2, Clang compiles `bits & (2**k - 1)` for k > 32 to BZHI and sets k
+// with an 8-bit move. That move depends on the register's previous value, often
+// the caller's last result, which serializes consecutive conversions (LLVM
+// issue 34055). Keeping the mask in a register avoids BZHI.
+template <typename Float>
+ZMIJ_INLINE auto get_significand(uint64_t bits) noexcept -> uint64_t {
+  uint64_t mask = float_traits<Float>::implicit_bit - 1;
+  if (ZMIJ_X86_64 && ZMIJ_CLANG_VERSION != 0) ZMIJ_ASM(("" : "+r"(mask)));
+  return bits & mask;
+}
+
 #if ZMIJ_USE_INT128 && defined(__APPLE__)
 constexpr bool use_umul128_hi64 = true;  // Use umul128_hi64 for division.
 #else
@@ -1264,8 +1280,8 @@ namespace detail {
 template <typename Float> auto to_decimal(Float value) noexcept -> dec_fp<> {
   using traits = float_traits<Float>;
   auto bits = traits::to_bits(value);
-  auto bin_exp = traits::get_exp(bits);  // binary exponent
-  auto bin_sig = traits::get_sig(bits);  // binary significand
+  auto bin_exp = traits::get_exp(bits);         // binary exponent
+  auto bin_sig = get_significand<Float>(bits);  // binary significand
   auto negative = traits::is_negative(bits);
   if ZMIJ_UNLIKELY (bin_exp == 0 || bin_exp == traits::exp_mask) {
     if (bin_exp != 0) return {bin_sig, nonfinite_exp, negative};
@@ -1294,8 +1310,8 @@ template <typename Float>
 auto write(char* buffer, Float value) noexcept -> char* {
   using traits = float_traits<Float>;
   auto bits = traits::to_bits(value);
-  auto bin_exp = traits::get_exp(bits);  // binary exponent
-  auto bin_sig = traits::get_sig(bits);  // binary significand
+  auto bin_exp = traits::get_exp(bits);         // binary exponent
+  auto bin_sig = get_significand<Float>(bits);  // binary significand
 
   *buffer = '-';
   buffer += traits::is_negative(bits);
@@ -1525,7 +1541,7 @@ auto write_scientific(char* buffer, Float value, int precision) noexcept
   using traits = float_traits<Float>;
   auto bits = traits::to_bits(value);
   auto bin_exp = traits::get_exp(bits);
-  auto bin_sig = traits::get_sig(bits);
+  auto bin_sig = get_significand<Float>(bits);
 
   *buffer = '-';
   buffer += traits::is_negative(bits);
@@ -1553,7 +1569,7 @@ auto write_general(char* buffer, Float value, int precision) noexcept -> char* {
   using traits = float_traits<Float>;
   auto bits = traits::to_bits(value);
   auto bin_exp = traits::get_exp(bits);
-  auto bin_sig = traits::get_sig(bits);
+  auto bin_sig = get_significand<Float>(bits);
 
   *buffer = '-';
   buffer += traits::is_negative(bits);
@@ -1607,7 +1623,7 @@ auto write_fixed(char* buffer, Float value, int precision) noexcept -> char* {
   using traits = float_traits<Float>;
   auto bits = traits::to_bits(value);
   auto bin_exp = traits::get_exp(bits);
-  auto bin_sig = traits::get_sig(bits);
+  auto bin_sig = get_significand<Float>(bits);
 
   *buffer = '-';
   buffer += traits::is_negative(bits);
@@ -1697,7 +1713,7 @@ auto write_hex(char* out, size_t n, Float value, int precision,
   using traits = float_traits<Float>;
   auto bits = traits::to_bits(value);
   auto bin_exp = traits::get_exp(bits);
-  auto bin_sig = traits::get_sig(bits);
+  auto bin_sig = get_significand<Float>(bits);
 
   writer w = {out, out + n, 0};
   if (traits::is_negative(bits)) w.write('-');
