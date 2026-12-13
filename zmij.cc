@@ -297,7 +297,15 @@ struct pow10_significand_table {
     int i = dec_exp - dec_exp_min;
     if (compress) return zmij::detail::compute_pow10(dec_exp);
     if (!split_tables) {
-      const uint64_t* p = data + i * 2;
+      if (zmij::detail::is_constant_evaluated())
+        return {data[i * 2], data[i * 2 + 1]};
+      // A byte offset behind a barrier keeps the loads at base + offset: Clang
+      // otherwise folds the index into a scaled lea and scaled loads, which
+      // lengthens the path from the exponent to the multiplication.
+      size_t offset = size_t(unsigned(i)) * 16;
+      ZMIJ_ASM(("" : "+r"(offset)));
+      const uint64_t* p = reinterpret_cast<const uint64_t*>(
+          reinterpret_cast<const char*>(data) + offset);
       return {p[0], p[1]};
     }
     // The caller passes -e - 1 as dec_exp, so ~dec_exp recovers e. Picking the
