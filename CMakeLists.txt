@@ -45,3 +45,10 @@ install(
   FILE zmij-config.cmake
   NAMESPACE zmij::
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/zmij)
+
+# The same from the build tree, so that a project that adds zmij with
+# add_subdirectory() can export its own targets that link zmij.
+export(
+  EXPORT zmij-targets
+  NAMESPACE zmij::
+  FILE ${PROJECT_BINARY_DIR}/zmij-targets.cmake)
