@@ -25,6 +25,8 @@ void* malloc(size_t n) { return fail_malloc ? nullptr : ::malloc(n); }
 // functions.
 #include "zmij.cc"
 
+using namespace zmij;
+
 // A copyable, inline-storage bigint for tests. bigint holds a raw limbs pointer,
 // so the copy re-points at this object's own storage.
 struct fixed_bigint : bigint {

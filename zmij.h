@@ -181,6 +181,13 @@ static_assert(!ZMIJ_USE_SSE4_1 || ZMIJ_USE_SSE, "SSE4.1 requires SSE");
 #  define ZMIJ_MAYBE_UNUSED
 #endif
 
+// Variables that zmij-inl.h's inline functions use, one per program.
+#if ZMIJ_CPLUSPLUS >= 201703L
+#  define ZMIJ_INLINE_VARIABLE inline
+#else
+#  define ZMIJ_INLINE_VARIABLE
+#endif
+
 #ifdef __GNUC__
 #  define ZMIJ_ASM(x) asm x
 #else

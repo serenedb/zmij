@@ -14,7 +14,7 @@ else ()
   set(ZMIJ_STANDARD cxx_std_11)
 endif ()
 
-add_library(zmij zmij.cc zmij-int.cc zmij.h)
+add_library(zmij zmij.cc zmij-int.cc zmij.h zmij-inl.h)
 add_library(zmij::zmij ALIAS zmij)
 target_include_directories(
   zmij PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
@@ -39,7 +39,7 @@ if (ZMIJ_TEST)
 endif ()
 
 install(TARGETS zmij EXPORT zmij-targets)
-install(FILES zmij.h zmij-to-chars.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES zmij.h zmij-inl.h zmij-to-chars.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(
   EXPORT zmij-targets
   FILE zmij-config.cmake
