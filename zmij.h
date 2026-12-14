@@ -1337,6 +1337,21 @@ auto write_unsigned(char* out, UInt value) noexcept -> char*;
 template <typename Int>
 auto write_signed(char* out, Int value) noexcept -> char*;
 
+// Writes value like write_unsigned, branching on its digit count: faster when
+// the digit counts of the values written repeat, slower when they vary at
+// random. Stores may run 16 bytes past the last digit.
+auto write_branchy(char* out, uint64_t value) noexcept -> char*;
+
+// Writes the len digits of value < 10^len, len in [1, 20], and nothing past
+// them.
+auto write_exact(char* out, uint64_t value, int len) noexcept -> char*;
+
+// Whether write_branchy and write_exact run zmij-int-inl.h's AVX-512 IFMA
+// kernels, which callers that inline zmij's kernels call in a function with
+// ZMIJ_IFMA_TARGET. Set when zmij-int.cc is initialized.
+extern const bool ifma_enabled;
+inline auto has_ifma() noexcept -> bool { return ifma_enabled; }
+
 // Writes 8 (uint32_t) or 16 (uint64_t) zero-padded digits and returns the
 // length of the field excluding trailing zeros.
 template <typename UInt>

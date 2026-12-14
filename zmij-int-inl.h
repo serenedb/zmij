@@ -695,10 +695,16 @@ ZMIJ_INLINE auto to_reversed_digits(uint64_t value, const data& d)
   return to_bcd_4x4(mnop_ijkl_efgh_abcd, d);
 }
 
+// The 16 ASCII digits of value in [0, 1e16), least significant first, for
+// revalign_shuffle's windows.
+ZMIJ_INLINE auto to_ascii16(uint64_t value, const data& d) noexcept
+    -> uint8x16_t {
+  return vaddq_u8(to_reversed_digits(value, d), vdupq_n_u8('0'));
+}
+
 ZMIJ_INLINE auto to_ascii16_and_shuffle(uint64_t value, uint8x16_t shuffle,
                                         const data& d) noexcept -> uint8x16_t {
-  uint8x16_t ascii = vaddq_u8(to_reversed_digits(value, d), vdupq_n_u8('0'));
-  return vqtbl1q_u8(ascii, shuffle);
+  return vqtbl1q_u8(to_ascii16(value, d), shuffle);
 }
 
 // Convert value in [0, 1e16) to ASCII digits, write left-aligned at out.
@@ -736,18 +742,28 @@ ZMIJ_INLINE void write_body16_pad(char* out, uint64_t value,
 #elif ZMIJ_USE_SSE4_1
 
 // Builds the 16 ASCII digits from the two 8-digit lanes (hi = value / 1e8,
-// lo = value % 1e8) and applies shuffle.
+// lo = value % 1e8), least significant first for revalign_shuffle's windows.
+ZMIJ_INLINE auto to_ascii16_lanes(uint32_t hi, uint32_t lo,
+                                  const data& d) noexcept -> __m128i {
+  const __m128i div10k = _mm_load_si128(m128ptr(&d.div10k));
+  const __m128i neg10k = _mm_load_si128(m128ptr(&d.neg10k));
+  __m128i x = _mm_set_epi64x(hi, lo);
+  // Compiler barrier: seeing the lanes' zero high halves, clang drops the mask
+  // that makes the first multiply a pmuludq and lowers it as a 64-bit multiply
+  // of three pmuludq.
+  ZMIJ_ASM(("" : "+x"(x)));
+  __m128i y = _mm_add_epi64(
+      x, _mm_mul_epu32(neg10k,
+                       _mm_srli_epi64(_mm_mul_epu32(x, div10k), div10k_exp)));
+  return to_ascii_4x4(y, d);
+}
+
+// The same with shuffle applied.
 ZMIJ_INLINE auto to_ascii16_lanes_and_shuffle(uint32_t hi, uint32_t lo,
                                               const __m128i& shuffle,
                                               const data& d) noexcept
     -> __m128i {
-  const __m128i div10k = _mm_load_si128(m128ptr(&d.div10k));
-  const __m128i neg10k = _mm_load_si128(m128ptr(&d.neg10k));
-  __m128i x = _mm_set_epi64x(hi, lo);
-  __m128i y = _mm_add_epi64(
-      x, _mm_mul_epu32(neg10k,
-                       _mm_srli_epi64(_mm_mul_epu32(x, div10k), div10k_exp)));
-  return _mm_shuffle_epi8(to_ascii_4x4(y, d), shuffle);
+  return _mm_shuffle_epi8(to_ascii16_lanes(hi, lo, d), shuffle);
 }
 
 ZMIJ_INLINE auto to_ascii16_and_shuffle(uint64_t value, const __m128i& shuffle,
@@ -1207,6 +1223,342 @@ ZMIJ_INLINE auto write_signed(char* out, Int value) noexcept -> char* {
   out += value < 0;
   return write_unsigned(out, mag);
 }
+
+// Kernels for callers that write the columns of a table or count the digits
+// first. write_unsigned takes no branch on the digit count and is the faster
+// one when the counts vary at random; write_branchy branches on it, which
+// predicts when the counts repeat, and write_exact writes exactly the counted
+// digits, for output that has no room past them.
+
+#if ZMIJ_USE_SSE4_1 || ZMIJ_USE_NEON
+static_assert(!is_big_endian, "the SIMD kernels assume little-endian");
+
+#  if ZMIJ_USE_SSE4_1
+using ascii16_t = __m128i;
+
+// The 16 ASCII digits of value < 1e16, least significant first.
+ZMIJ_INLINE auto ascii16(uint64_t value, const data& d) noexcept -> ascii16_t {
+  return to_ascii16_lanes(uint32_t(value / 100000000),
+                          uint32_t(value % 100000000), d);
+}
+
+// The same for hi * 1e8 + lo, hi and lo < 1e8.
+ZMIJ_INLINE auto ascii16(uint64_t hi, uint64_t lo, const data& d) noexcept
+    -> ascii16_t {
+  return to_ascii16_lanes(uint32_t(hi), uint32_t(lo), d);
+}
+
+ZMIJ_INLINE auto shuffle16(ascii16_t digits,
+                           const unsigned char* window) noexcept -> ascii16_t {
+  return _mm_shuffle_epi8(digits, _mm_loadu_si128(m128ptr(window)));
+}
+
+ZMIJ_INLINE void store16(char* out, ascii16_t text) noexcept {
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(out), text);
+}
+
+// The number of digits up to the last nonzero one of 16 in print order.
+ZMIJ_INLINE auto significant16(ascii16_t text) noexcept -> int {
+  uint32_t nonzero =
+      uint32_t(_mm_movemask_epi8(_mm_cmpgt_epi8(text, _mm_set1_epi8('0'))));
+  return 32 - clz(uint64_t(nonzero) << 32 | 1u << 31);
+}
+#  else
+using ascii16_t = uint8x16_t;
+
+ZMIJ_INLINE auto ascii16(uint64_t value, const data& d) noexcept -> ascii16_t {
+  return to_ascii16(value, d);
+}
+
+ZMIJ_INLINE auto ascii16(uint64_t hi, uint64_t lo, const data& d) noexcept
+    -> ascii16_t {
+  return to_ascii16(hi * 100000000 + lo, d);
+}
+
+ZMIJ_INLINE auto shuffle16(ascii16_t digits,
+                           const unsigned char* window) noexcept -> ascii16_t {
+  return vqtbl1q_u8(digits, vld1q_u8(window));
+}
+
+ZMIJ_INLINE void store16(char* out, ascii16_t text) noexcept {
+  vst1q_u8(reinterpret_cast<uint8_t*>(out), text);
+}
+
+ZMIJ_INLINE auto significant16(ascii16_t text) noexcept -> int {
+  // One bit per nonzero digit, in four-bit groups, as in shrn's movemask.
+  uint8x8_t nibbles =
+      vshrn_n_u16(vreinterpretq_u16_u8(vcgtq_u8(text, vdupq_n_u8('0'))), 4);
+  uint64_t nonzero = vget_lane_u64(vreinterpret_u64_u8(nibbles), 0);
+  return nonzero == 0 ? 0 : 16 - clz(nonzero) / 4;
+}
+#  endif
+
+// revalign_shuffle's window that puts the last len of the 16 digits first, in
+// print order, and zeros after them.
+ZMIJ_INLINE auto window(const data& d, uint64_t len) noexcept -> const
+    unsigned char* {
+  return d.revalign_shuffle + (16 - len);
+}
+
+// The 16 digits of hi * 1e8 + lo, hi and lo < 1e8, in print order.
+ZMIJ_INLINE auto digits16(uint64_t hi, uint64_t lo, const data& d) noexcept
+    -> ascii16_t {
+  return shuffle16(ascii16(hi, lo, d), window(d, 16));
+}
+
+// Writes the last len of the 16 digits at out, then zeros up to out + 16.
+ZMIJ_INLINE auto put16(char* out, ascii16_t digits, uint64_t len,
+                       const data& d) noexcept -> char* {
+  store16(out, shuffle16(digits, window(d, len)));
+  return out + len;
+}
+
+// The four digits of n < 10000 in memory order, as two pairs.
+ZMIJ_INLINE auto four_digits(uint32_t n) noexcept -> uint32_t {
+  uint32_t high = (n * div100_sig) >> div100_exp;
+  uint16_t pairs[2];
+  memcpy(&pairs[0], digits2(high), 2);
+  memcpy(&pairs[1], digits2(n - high * 100), 2);
+  uint32_t text;
+  memcpy(&text, pairs, sizeof(text));
+  return text;
+}
+
+// Writes the len chars of text, len in [1, 4], from its low bytes, and nothing
+// past them.
+ZMIJ_INLINE void write_short(char* out, uint32_t text, uint64_t len) noexcept {
+  if (len >= 2) {
+    uint16_t head = uint16_t(text), tail = uint16_t(text >> (8 * (len - 2)));
+    memcpy(out, &head, 2);
+    memcpy(out + len - 2, &tail, 2);
+    return;
+  }
+  *out = char(text);
+}
+
+// write_exact for value >= 10000, out of line so that callers inline the
+// short path.
+ZMIJ_NOINLINE inline auto write_exact_long(char* out, uint64_t value,
+                                           uint64_t len,
+                                           const data& data_ref) noexcept
+    -> char* {
+  const auto* dp = &data_ref;
+  ZMIJ_ASM(("" : "+r"(dp)));  // Load constants from memory.
+  const data& d = *dp;
+  char* end = out + len;
+  if (value < 10000000000000000ull) {
+    char block[16];
+    store16(block, shuffle16(ascii16(value, d), window(d, 16)));
+    if (len >= 8) {
+      memcpy(out, block + 16 - len, 8);
+      memcpy(end - 8, block + 8, 8);
+    } else {
+      memcpy(out, block + 16 - len, 4);
+      memcpy(end - 4, block + 12, 4);
+    }
+    return end;
+  }
+  uint64_t top = value / 10000000000000000ull;
+  uint64_t low = value - top * 10000000000000000ull;
+  write_short(out, four_digits(uint32_t(top)) >> (8 * (20 - len)), len - 16);
+  store16(end - 16, shuffle16(ascii16(low, d), window(d, 16)));
+  return end;
+}
+
+// Writes the len digits of value < 10^len, len in [1, 20], and nothing past
+// them.
+ZMIJ_INLINE auto write_exact(char* out, uint64_t value, uint64_t len,
+                             const data& d) noexcept -> char* {
+  if (value < 10000) {
+    write_short(out, four_digits(uint32_t(value)) >> (8 * (4 - len)), len);
+    return out + len;
+  }
+  return write_exact_long(out, value, len, d);
+}
+
+// Writes n < 10000 and up to four bytes: four digits take one branch.
+ZMIJ_INLINE auto write_below_1e4(char* out, uint32_t n, const data& d) noexcept
+    -> char* {
+  if (n >= 1000) {
+    uint32_t high = (n * div100_sig) >> div100_exp;
+    memcpy(out, digits2(high), 2);
+    memcpy(out + 2, digits2(n - high * 100), 2);
+    return out + 4;
+  }
+  uint64_t len = count_digits_lt_1e16(n, d);
+  uint32_t text = four_digits(n) >> (8 * (4 - len));
+  memcpy(out, &text, 4);
+  return out + len;
+}
+
+// Writes value at out, branching on its digit count, and up to 16 bytes past
+// the digits.
+// Writes value >= 1e16: up to four digits, then 16.
+ZMIJ_INLINE auto write_above_1e16(char* out, uint64_t value,
+                                  const data& data_ref) noexcept -> char* {
+  const auto* dp = &data_ref;
+  ZMIJ_ASM(("" : "+r"(dp)));  // Load constants from memory.
+  const data& d = *dp;
+  uint64_t top = value / 10000000000000000ull;
+  uint64_t low = value - top * 10000000000000000ull;
+#  if ZMIJ_USE_AVX2
+  return write_body_head16_pad(out, top, count_digits_lt_1e16(top, d), low, d);
+#  else
+  out = write_body(out, top, count_digits_lt_1e16(top, d), d);
+  write_body16_pad(out, low, d);
+  return out + 16;
+#  endif
+}
+
+// Writes value in [1e4, 1e16), branching on its digit count.
+ZMIJ_INLINE auto write_branchy_body(char* out, uint64_t value,
+                                    const data& data_ref) noexcept -> char* {
+  const auto* dp = &data_ref;
+  ZMIJ_ASM(("" : "+r"(dp)));  // Load constants from memory.
+  const data& d = *dp;
+  ascii16_t digits = ascii16(value, d);
+  if (value < 100000000) {
+    if (value < 1000000) {
+      if (value < 100000) return put16(out, digits, 5, d);
+      return put16(out, digits, 6, d);
+    }
+    if (value < 10000000) return put16(out, digits, 7, d);
+    return put16(out, digits, 8, d);
+  }
+  if (value < 1000000000000ull) {
+    if (value < 10000000000ull) {
+      if (value < 1000000000ull) return put16(out, digits, 9, d);
+      return put16(out, digits, 10, d);
+    }
+    if (value < 100000000000ull) return put16(out, digits, 11, d);
+    return put16(out, digits, 12, d);
+  }
+  if (value < 100000000000000ull) {
+    if (value < 10000000000000ull) return put16(out, digits, 13, d);
+    return put16(out, digits, 14, d);
+  }
+  if (value < 1000000000000000ull) return put16(out, digits, 15, d);
+  return put16(out, digits, 16, d);
+}
+
+ZMIJ_INLINE auto write_branchy(char* out, uint64_t value,
+                               const data& d) noexcept -> char* {
+  if (value < 10000) return write_below_1e4(out, uint32_t(value), d);
+  if ZMIJ_LIKELY (value < 10000000000000000ull) {
+    return write_branchy_body(out, value, d);
+  }
+  return write_above_1e16(out, value, d);
+}
+
+#else  // !(ZMIJ_USE_SSE4_1 || ZMIJ_USE_NEON)
+
+ZMIJ_INLINE auto write_exact(char* out, uint64_t value, uint64_t len,
+                             const data&) noexcept -> char* {
+  char* end = out + len;
+  char* p = end;
+  while (value >= 100) {
+    p -= 2;
+    memcpy(p, digits2(value % 100), 2);
+    value /= 100;
+  }
+  if (value >= 10) {
+    p -= 2;
+    memcpy(p, digits2(value), 2);
+  } else {
+    *--p = char('0' + value);
+  }
+  return end;
+}
+
+ZMIJ_INLINE auto write_branchy(char* out, uint64_t value,
+                               const data& d) noexcept -> char* {
+  return write_exact(out, value, count_digits(value, d), d);
+}
+
+#endif  // ZMIJ_USE_SSE4_1 || ZMIJ_USE_NEON
+
+#if ZMIJ_USE_SSE && ZMIJ_X86_64 && (defined(__GNUC__) || defined(__clang__))
+#  define ZMIJ_USE_IFMA 1
+#  define ZMIJ_IFMA_TARGET \
+    __attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,avx512ifma")))
+
+// AVX-512 IFMA kernels, for CPUs that has_ifma() detects at run time. Each
+// digit is the high bits of ten times a 52-bit fraction value / 10^k, and
+// masked stores write exactly the digits, so write is also an exact writer.
+namespace ifma {
+
+constexpr uint64_t fraction_one = uint64_t(1) << 52;
+
+// The eight digits of value < 1e8 as ASCII, one per 64-bit lane.
+ZMIJ_IFMA_TARGET inline auto eight_digits(uint64_t value) noexcept -> __m512i {
+  const __m512i scale = _mm512_setr_epi64(
+      fraction_one / 100000000, fraction_one / 10000000, fraction_one / 1000000,
+      fraction_one / 100000, fraction_one / 10000, fraction_one / 1000,
+      fraction_one / 100, fraction_one / 10);
+  __m512i fraction =
+      _mm512_madd52lo_epu64(scale, _mm512_set1_epi64(int64_t(value)), scale);
+  return _mm512_madd52hi_epu64(_mm512_set1_epi64('0'), fraction,
+                               _mm512_set1_epi64(10));
+}
+
+// The 16 digits of hi * 1e8 + lo, hi and lo < 1e8, in print order.
+ZMIJ_IFMA_TARGET inline auto digits16(uint64_t hi, uint64_t lo) noexcept
+    -> __m128i {
+  return _mm_unpacklo_epi64(_mm512_cvtepi64_epi8(eight_digits(hi)),
+                            _mm512_cvtepi64_epi8(eight_digits(lo)));
+}
+
+ZMIJ_IFMA_TARGET inline auto store_up_to_8(char* out, uint64_t value,
+                                           const data& d) noexcept -> char* {
+  uint64_t count = count_digits_lt_1e16(value, d);
+  _mm_mask_storeu_epi8(out + count - 8, __mmask16((0xff00u >> count) & 0xffu),
+                       _mm512_cvtepi64_epi8(eight_digits(value)));
+  return out + count;
+}
+
+ZMIJ_IFMA_TARGET inline auto store_up_to_16(char* out, uint64_t value,
+                                            const data& d) noexcept -> char* {
+  uint64_t count = count_digits_lt_1e16(value, d);
+  _mm_mask_storeu_epi8(out + count - 16, __mmask16(0xffff0000u >> count),
+                       digits16(value / 100000000, value % 100000000));
+  return out + count;
+}
+
+ZMIJ_IFMA_TARGET inline auto store_above_16(char* out, uint64_t value,
+                                            const data& d) noexcept -> char* {
+  uint64_t top = value / 10000000000000000ull;
+  uint64_t low = value - top * 10000000000000000ull;
+  out = store_up_to_8(out, top, d);
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(out),
+                   digits16(low / 100000000, low % 100000000));
+  return out + 16;
+}
+
+// Writes exactly the digits of value, branching on 1e8 and 1e16.
+ZMIJ_IFMA_TARGET inline auto write(char* out, uint64_t value,
+                                   const data& d) noexcept -> char* {
+  if (value < 100000000) return store_up_to_8(out, value, d);
+  if (value < 10000000000000000ull) return store_up_to_16(out, value, d);
+  return store_above_16(out, value, d);
+}
+
+// The same with one branch, on 1e16, for digit counts that vary.
+ZMIJ_IFMA_TARGET inline auto write_varying(char* out, uint64_t value,
+                                           const data& d) noexcept -> char* {
+  if (value < 10000000000000000ull) return store_up_to_16(out, value, d);
+  return store_above_16(out, value, d);
+}
+
+// The number of digits up to the last nonzero one of 16 in print order.
+ZMIJ_IFMA_TARGET inline auto significant16(__m128i text) noexcept -> int {
+  uint32_t nonzero = uint32_t(_mm_cmpgt_epi8_mask(text, _mm_set1_epi8('0')));
+  return 32 - clz(uint64_t(nonzero) << 32 | 1u << 31);
+}
+
+}  // namespace ifma
+#else
+#  define ZMIJ_USE_IFMA 0
+#endif
 
 }  // namespace itoa
 

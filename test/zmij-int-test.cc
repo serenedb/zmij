@@ -143,6 +143,78 @@ TYPED_TEST(int_test, boundary_values) {
   }
 }
 
+// Values for the uint64_t kernels: the boundaries, every value below 1e5 and
+// random values of every magnitude.
+auto kernel_values() -> std::vector<uint64_t> {
+  std::vector<uint64_t> result;
+  for (candidate c : boundary_candidates<uint64_t>()) {
+    if (in_range<uint64_t>(c)) result.push_back(to_value<uint64_t>(c));
+  }
+  for (uint64_t v = 0; v < 100000; ++v) result.push_back(v);
+  uint64_t x = 42;
+  for (int i = 0; i < 100000; ++i) {
+    x = x * 6364136223846793005u + 1442695040888963407u;
+    result.push_back(x >> (x >> 58));
+  }
+  return result;
+}
+
+// Writes value with write(out, value, len) into a buffer of exactly its digits
+// and verifies the bytes around them stay untouched.
+template <typename Write>
+auto exact_to_string(uint64_t value, Write write) -> std::string {
+  constexpr size_t guard_size = 32;
+  char storage[20 + 2 * guard_size];
+  memset(storage, '?', sizeof(storage));
+  char* out = storage + guard_size;
+  size_t len = fmt::to_string(value).size();
+  char* end = write(out, value, int(len));
+  EXPECT_EQ(end, out + len) << value;
+  EXPECT_EQ(find_clobbered(storage, guard_size), guard_size) << value;
+  EXPECT_EQ(find_clobbered(out + len, guard_size), guard_size) << value;
+  return std::string(out, out + len);
+}
+
+TEST(int_kernel_test, write_exact) {
+  for (uint64_t v : kernel_values()) {
+    std::string expected = fmt::to_string(v);
+    EXPECT_EQ(exact_to_string(v,
+                              [](char* out, uint64_t value, int len) {
+                                return zmij::detail::write_exact(out, value,
+                                                                 len);
+                              }),
+              expected);
+    EXPECT_EQ(exact_to_string(v,
+                              [](char* out, uint64_t value, int len) {
+                                return zmij::itoa::write_exact(
+                                    out, value, uint64_t(len),
+                                    zmij::itoa::static_data);
+                              }),
+              expected);
+#if ZMIJ_USE_IFMA
+    if (zmij::detail::has_ifma()) {
+      EXPECT_EQ(exact_to_string(v,
+                                [](char* out, uint64_t value, int) {
+                                  return zmij::itoa::ifma::write_varying(
+                                      out, value, zmij::itoa::static_data);
+                                }),
+                expected);
+    }
+#endif
+  }
+}
+
+TEST(int_kernel_test, write_branchy) {
+  for (uint64_t v : kernel_values()) {
+    std::string expected = fmt::to_string(v);
+    char buffer[64];
+    char* end = zmij::detail::write_branchy(buffer, v);
+    EXPECT_EQ(std::string(buffer, end), expected);
+    end = zmij::itoa::write_branchy(buffer, v, zmij::itoa::static_data);
+    EXPECT_EQ(std::string(buffer, end), expected);
+  }
+}
+
 TEST(int_api_test, truncation) {
   char buffer[4];
   char* end = zmij::write(buffer, 4, 123456);
