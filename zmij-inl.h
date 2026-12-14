@@ -1865,6 +1865,95 @@ auto write_hex(char* out, size_t n, Float value, int precision,
   return w.write(exp, int(write_hex_exp(exp, int(bin_exp)) - exp));
 }
 
+// The shortest decimal representation of a finite nonzero number that
+// round-trips, as 17 digits for callers that lay out floating-point numbers and
+// convert digits to text themselves: hi and lo are the first 16 as two halves
+// of 8 with the leading digit nonzero, extra is the 17th and exponent is the
+// decimal exponent of the leading digit. num_digits is the number of
+// significant digits when the last of them is known to be nonzero, else 0 and
+// the significant digits are those before the trailing zeros of the 16. Such
+// callers include zmij-inl.h to get it inline.
+struct decimal_digits {
+  uint64_t hi;
+  uint64_t lo;
+  char extra;
+  int num_digits;
+  int exponent;
+};
+
+// The shorter candidate of a subnormal, which comes out short, padded to the
+// length of a normal's; last_digit is negative when there is none. Out of line
+// and returned in registers: inlining it or returning it in memory slows the
+// hot path of to_decimal_digits down.
+struct subnormal_decimal {
+  uint64_t sig;
+  int exp;
+  int last_digit;
+};
+
+template <typename T>
+ZMIJ_NOINLINE auto to_subnormal_decimal(uint64_t bin_sig) noexcept
+    -> subnormal_decimal {
+  using traits = float_traits<T>;
+  constexpr int max_digits = traits::num_bits == 64 ? 17 : 9;
+  auto dec = zmij::to_decimal<T>(bin_sig, 1, true, zmij::static_data);
+  int num_digits = compute_dec_exp(63 - clz(dec.sig | 1)) + (dec.sig != 0);
+  num_digits += dec.sig >= zmij::pow10s[num_digits];
+  int num_zeros = max_digits - 3 - num_digits;
+  if (num_zeros < 0)
+    return {dec.sig, dec.exp, dec.has_last_digit ? dec.last_digit : -1};
+  uint64_t sig =
+      dec.sig * 10 + uint64_t(-int(dec.has_last_digit) & dec.last_digit);
+  return {sig * zmij::pow10s[num_zeros], dec.exp - num_zeros - 1, -1};
+}
+
+template <typename T>
+ZMIJ_INLINE auto to_decimal_digits(T x) noexcept -> decimal_digits {
+  using traits = float_traits<T>;
+  constexpr int max_digits = traits::num_bits == 64 ? 17 : 9;
+  auto bits = traits::to_bits(x);
+  auto bin_exp = traits::get_exp(bits);
+  auto bin_sig = zmij::get_significand<T>(bits);
+  zmij::shortest_decimal dec;
+  if ZMIJ_UNLIKELY (bin_exp == 0) {
+    auto sub = to_subnormal_decimal<T>(bin_sig);
+    dec = {sub.sig, sub.exp, sub.last_digit, sub.last_digit >= 0};
+  } else {
+    dec = zmij::to_decimal<T>(bin_sig | traits::implicit_bit, bin_exp,
+                              bin_sig != 0, zmij::static_data);
+  }
+  // The shorter candidate has max_digits - 2 or max_digits - 1 digits; widen
+  // it to max_digits - 1 with the last digit, which otherwise goes after it.
+  // Both conditions are data-dependent, so select with masks behind compiler
+  // barriers: a branch here mispredicts on random inputs.
+  int last_digit = dec.last_digit;
+  uint64_t last_mask = 0 - uint64_t(dec.has_last_digit);
+  bool has_extra_digit = dec.sig >= zmij::pow10s[max_digits - 2];
+  uint64_t extra_mask = 0 - uint64_t(has_extra_digit);
+  ZMIJ_ASM(("" : "+r"(last_digit), "+r"(last_mask), "+r"(extra_mask)));
+  uint64_t last = uint64_t(last_digit) & last_mask;
+  int exp = dec.exp + max_digits - 2 + int(has_extra_digit);
+  uint64_t sig = (dec.sig & extra_mask) | ((dec.sig * 10 + last) & ~extra_mask);
+  char extra = char('0' + (last & extra_mask));
+  // The 16 digits as two halves of 8; a float's up to 9 digits go to the top.
+  uint64_t hi = 0, lo = 0;
+  if (traits::num_bits == 32) {
+    if ZMIJ_UNLIKELY (sig < zmij::pow10s[max_digits - 2]) {
+      sig *= 10;
+      last_mask = 0;
+      --exp;
+    }
+    hi = sig;
+    lo = (last & extra_mask) * 10000000;
+    extra = '0';
+  } else {
+    hi = sig / 100000000;
+    lo = sig - hi * 100000000;
+  }
+  uint64_t all_digits = uint64_t(max_digits - 1) + uint64_t(has_extra_digit);
+  return {hi, lo, extra, int(all_digits & last_mask), exp};
+}
+
 }  // namespace detail
 }  // namespace zmij
 

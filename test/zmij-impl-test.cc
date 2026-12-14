@@ -8,9 +8,11 @@
 #include <stddef.h>  // size_t
 #include <stdio.h>
 #include <stdlib.h>  // malloc
+#include <string.h>  // memcpy
 
 #include <cmath>   // std::isfinite
 #include <limits>  // std::numeric_limits
+#include <random>  // std::mt19937_64
 #include <string>
 #include <type_traits>  // std::is_same
 
@@ -361,6 +363,74 @@ TEST(zmij_impl_test, shortest_big_double) {
     EXPECT_EQ(std::string(big, zmij::detail::write_big(big, sizeof(big), v)),
               std::string(fast, zmij::detail::write(fast, v)))
         << v;
+  }
+}
+
+// Returns the shortest digits of value without trailing zeros and the decimal
+// exponent of the leading digit as "<digits>e<exp>", from to_decimal.
+template <typename Float> auto shortest_string(Float value) -> std::string {
+  zmij::dec_fp<> dec = zmij::detail::to_decimal(value);
+  std::string digits = std::to_string(dec.sig);
+  int exp = dec.exp + int(digits.size()) - 1;
+  digits.erase(digits.find_last_not_of('0') + 1);
+  return digits + "e" + std::to_string(exp);
+}
+
+// The same from to_decimal_digits.
+template <typename Float>
+auto decimal_digits_string(Float value) -> std::string {
+  zmij::detail::decimal_digits dec = zmij::detail::to_decimal_digits(value);
+  char halves[48];
+  int size = snprintf(halves, sizeof(halves), "%08llu%08llu",
+                      static_cast<unsigned long long>(dec.hi),
+                      static_cast<unsigned long long>(dec.lo));
+  EXPECT_EQ(size, 16) << value;
+  std::string digits = std::string(halves, 16) + dec.extra;
+  digits.resize(dec.num_digits != 0 ? size_t(dec.num_digits) : 16);
+  digits.erase(digits.find_last_not_of('0') + 1);
+  return digits + "e" + std::to_string(dec.exponent);
+}
+
+TEST(zmij_impl_test, to_decimal_digits) {
+  double doubles[] = {1.0,
+                      0.1,
+                      0.3,
+                      43210.0,
+                      1e23,
+                      9007199254740993.0,
+                      5.444310685350916e+14,
+                      std::numeric_limits<double>::max(),
+                      std::numeric_limits<double>::min(),
+                      std::numeric_limits<double>::denorm_min(),
+                      std::numeric_limits<double>::denorm_min() * 12345};
+  for (double v : doubles) {
+    EXPECT_EQ(decimal_digits_string(v), shortest_string(v)) << v;
+    EXPECT_EQ(decimal_digits_string(-v), shortest_string(-v)) << -v;
+  }
+  float floats[] = {1.0f,
+                    0.1f,
+                    0.3f,
+                    16777217.0f,
+                    std::numeric_limits<float>::max(),
+                    std::numeric_limits<float>::min(),
+                    std::numeric_limits<float>::denorm_min(),
+                    std::numeric_limits<float>::denorm_min() * 123};
+  for (float v : floats)
+    EXPECT_EQ(decimal_digits_string(v), shortest_string(v)) << v;
+  std::mt19937_64 gen(42);
+  for (int i = 0; i < 1000000; ++i) {
+    uint64_t bits = gen();
+    double d;
+    memcpy(&d, &bits, sizeof(d));
+    if (std::isfinite(d) && d != 0) {
+      ASSERT_EQ(decimal_digits_string(d), shortest_string(d)) << bits;
+    }
+    uint32_t bits32 = uint32_t(bits);
+    float f;
+    memcpy(&f, &bits32, sizeof(f));
+    if (std::isfinite(f) && f != 0) {
+      ASSERT_EQ(decimal_digits_string(f), shortest_string(f)) << bits32;
+    }
   }
 }
 
