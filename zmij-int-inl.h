@@ -743,11 +743,11 @@ ZMIJ_INLINE void write_body16_pad(char* out, uint64_t value,
 
 // Builds the 16 ASCII digits from the two 8-digit lanes (hi = value / 1e8,
 // lo = value % 1e8), least significant first for revalign_shuffle's windows.
-ZMIJ_INLINE auto to_ascii16_lanes(uint32_t hi, uint32_t lo,
+ZMIJ_INLINE auto to_ascii16_lanes(uint64_t hi, uint64_t lo,
                                   const data& d) noexcept -> __m128i {
   const __m128i div10k = _mm_load_si128(m128ptr(&d.div10k));
   const __m128i neg10k = _mm_load_si128(m128ptr(&d.neg10k));
-  __m128i x = _mm_set_epi64x(hi, lo);
+  __m128i x = _mm_set_epi64x(int64_t(hi), int64_t(lo));
   // Compiler barrier: seeing the lanes' zero high halves, clang drops the mask
   // that makes the first multiply a pmuludq and lowers it as a 64-bit multiply
   // of three pmuludq.
@@ -1249,14 +1249,13 @@ using ascii16_t = __m128i;
 
 // The 16 ASCII digits of value < 1e16, least significant first.
 ZMIJ_INLINE auto ascii16(uint64_t value, const data& d) noexcept -> ascii16_t {
-  return to_ascii16_lanes(uint32_t(value / 100000000),
-                          uint32_t(value % 100000000), d);
+  return to_ascii16_lanes(value / 100000000, value % 100000000, d);
 }
 
 // The same for hi * 1e8 + lo, hi and lo < 1e8.
 ZMIJ_INLINE auto ascii16(uint64_t hi, uint64_t lo, const data& d) noexcept
     -> ascii16_t {
-  return to_ascii16_lanes(uint32_t(hi), uint32_t(lo), d);
+  return to_ascii16_lanes(hi, lo, d);
 }
 
 ZMIJ_INLINE auto shuffle16(ascii16_t digits,
