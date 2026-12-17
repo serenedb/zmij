@@ -1224,6 +1224,17 @@ ZMIJ_INLINE auto write_signed(char* out, Int value) noexcept -> char* {
   return write_unsigned(out, mag);
 }
 
+// The position of the highest set bit of x, counted from 1, or 0 for x == 0.
+// The count of a text's digits waits for it, so it takes one instruction with
+// the subtraction where the leading-zero count is defined at zero.
+ZMIJ_INLINE auto bit_length(uint32_t x) noexcept -> int {
+#if ZMIJ_HAS_BUILTIN(__builtin_clzg)
+  return 32 - __builtin_clzg(x, 32);
+#else
+  return x == 0 ? 0 : 64 - clz(x);
+#endif
+}
+
 // Kernels for callers that write the columns of a table or count the digits
 // first. write_unsigned takes no branch on the digit count and is the faster
 // one when the counts vary at random; write_branchy branches on it, which
@@ -1261,7 +1272,7 @@ ZMIJ_INLINE void store16(char* out, ascii16_t text) noexcept {
 ZMIJ_INLINE auto significant16(ascii16_t text) noexcept -> int {
   uint32_t nonzero =
       uint32_t(_mm_movemask_epi8(_mm_cmpgt_epi8(text, _mm_set1_epi8('0'))));
-  return 32 - clz(uint64_t(nonzero) << 32 | 1u << 31);
+  return bit_length(nonzero);
 }
 #  else
 using ascii16_t = uint8x16_t;
@@ -1552,7 +1563,7 @@ ZMIJ_IFMA_TARGET inline auto write_varying(char* out, uint64_t value,
 // The number of digits up to the last nonzero one of 16 in print order.
 ZMIJ_IFMA_TARGET inline auto significant16(__m128i text) noexcept -> int {
   uint32_t nonzero = uint32_t(_mm_cmpgt_epi8_mask(text, _mm_set1_epi8('0')));
-  return 32 - clz(uint64_t(nonzero) << 32 | 1u << 31);
+  return bit_length(nonzero);
 }
 
 }  // namespace ifma
